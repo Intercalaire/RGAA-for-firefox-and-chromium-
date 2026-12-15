@@ -22,6 +22,7 @@ const path = require('path');
 const { execSync } = require('child_process');
 const { pathToFileURL } = require('url');
 const { executerTestsBonus, requalifierAnomalies, verifierChargement, avecDelai } = require('./tests-bonus');
+const { schemaCouleurs, argumentChromium } = require('./theme');
 
 const CONFIG = './pa11yci.json';
 const RAPPORT = './pa11y-report.json';
@@ -48,11 +49,11 @@ function entreeDuPaquet(pkg) {
   return choisir(exp) || pkg.module || pkg.main || 'index.js';
 }
 
-// Liste les dossiers ou Puppeteer peut se trouver, en remontant depuis pa11y-ci,
-// comme le fait Node pour resoudre un module.
-function dossiersCandidats() {
+// Liste les dossiers ou un paquet de pa11y-ci (puppeteer, axe-core) peut se
+// trouver, en remontant depuis pa11y-ci, comme le fait Node pour resoudre un module.
+function dossiersCandidats(paquet) {
   const candidats = [];
-  if (process.env.A11Y_PUPPETEER) candidats.push(process.env.A11Y_PUPPETEER);
+  if (paquet === 'puppeteer' && process.env.A11Y_PUPPETEER) candidats.push(process.env.A11Y_PUPPETEER);
 
   let binaire;
   try {
@@ -63,15 +64,15 @@ function dossiersCandidats() {
 
   let dossier = path.dirname(binaire);
   while (dossier !== path.dirname(dossier)) {
-    candidats.push(path.join(dossier, 'node_modules', 'puppeteer'));
-    candidats.push(path.join(dossier, 'node_modules', 'pa11y', 'node_modules', 'puppeteer'));
+    candidats.push(path.join(dossier, 'node_modules', paquet));
+    candidats.push(path.join(dossier, 'node_modules', 'pa11y', 'node_modules', paquet));
     dossier = path.dirname(dossier);
   }
   return candidats;
 }
 
 async function chargerPuppeteer() {
-  for (const dossier of dossiersCandidats()) {
+  for (const dossier of dossiersCandidats('puppeteer')) {
     const fichierPkg = path.join(dossier, 'package.json');
     if (!fs.existsSync(fichierPkg)) continue;
     const pkg = JSON.parse(fs.readFileSync(fichierPkg, 'utf8'));
@@ -85,7 +86,30 @@ async function chargerPuppeteer() {
   );
 }
 
+// axe-core de pa11y-ci, celui qui analyse deja les pages.
+function sourceAxe() {
+  const fichier = dossiersCandidats('axe-core').map((d) => path.join(d, 'axe.min.js')).find((f) => fs.existsSync(f));
+  return fichier ? fs.readFileSync(fichier, 'utf8') : null;
+}
+
 /* ------------------------------------------------------------------ */
+
+// Regles axe qui ont trouve des elements a controler sur la page, reussies ou
+// non : pa11y ne les rend pas, rgaa-report.js en tire les criteres applicables
+// du taux RGAA. Memes niveaux que le kit Firefox, sans les regles ignorees.
+// page.evaluate, et non une balise script : la CSP de la page ne s'y applique pas.
+const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
+
+async function reglesAppliquees(page, axe, ignorees) {
+  if (!axe) return [];
+  await page.evaluate(axe);
+  return page.evaluate(async (tags, ignorer) => {
+    const connues = new Set(window.axe.getRules().map((r) => r.ruleId));
+    const rules = Object.fromEntries(ignorer.filter((id) => connues.has(id)).map((id) => [id, { enabled: false }]));
+    const r = await window.axe.run(document, { runOnly: { type: 'tag', values: tags }, rules });
+    return [...r.passes, ...r.violations, ...r.incomplete].map((x) => x.id);
+  }, TAGS, ignorees);
+}
 
 function lireUrls() {
   if (process.env.A11Y_URL) return process.env.A11Y_URL.split(',').filter(Boolean);
@@ -117,15 +141,19 @@ async function main() {
     process.exit(1);
   }
 
+  const axe = sourceAxe();
+  if (!axe) console.error('axe-core introuvable : le taux RGAA ne compte que les criteres en erreur.');
+  const ignorees = fs.existsSync(CONFIG) ? (JSON.parse(fs.readFileSync(CONFIG, 'utf8')).defaults || {}).ignore || [] : [];
   const puppeteer = await chargerPuppeteer();
   const navigateur = await puppeteer.launch({
     // 4.10
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required', '--mute-audio']
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required', '--mute-audio', argumentChromium()]
   });
 
   const rapport = lireRapport();
   rapport.results = rapport.results || {};
   rapport.echecs = {};
+  rapport.reglesAppliquees = {};
   let ajouts = 0;
   let erreursAjoutees = 0;
   let echecs = 0;
@@ -149,10 +177,19 @@ async function main() {
       rapport.results[cle] = apres;
     }
 
+    // Avant les tests bonus, dont le parcours au clavier modifie la page.
+    let regles = [];
+    try {
+      regles = await reglesAppliquees(page, axe, ignorees);
+    } catch (erreur) {
+      console.error(` > ${url} - regles axe non relevees : ${erreur.message}`);
+    }
+
     const anomalies = await executerTestsBonus(page);
     const erreurs = anomalies.filter((a) => a.type === 'error').length;
 
     const cleBonus = cleDuRapport(rapport, url) || url;
+    rapport.reglesAppliquees[cleBonus] = regles;
     rapport.results[cleBonus] = [...(rapport.results[cleBonus] || []), ...anomalies];
     ajouts += anomalies.length;
     erreursAjoutees += erreurs;
@@ -164,6 +201,8 @@ async function main() {
     for (const url of urls) {
       const page = await navigateur.newPage();
       try {
+        // Le theme de pa11y-ci, pour que les tests bonus voient les memes couleurs.
+        await page.emulateMediaFeatures([{ name: 'prefers-color-scheme', value: schemaCouleurs() }]);
         await avecDelai(analyser(page, url), url);
       } catch (erreur) {
         console.error(` > ${url} - echec : ${erreur.message}`);

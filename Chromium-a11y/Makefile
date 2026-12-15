@@ -27,15 +27,25 @@ PORT    ?= 3000
 RACINE  ?= ..
 SERVEUR ?= npx --yes serve "$(RACINE)" -l $(PORT) --no-port-switching
 
-# Tester seulement certaines pages, sans toucher a la liste :
+# Tester d'autres pages que celles de pa11yci.json, sans toucher a la liste :
 #   make test URL=/contact.html             (page du serveur local)
 #   make test URL=https://exemple.gouv.fr/  (adresse complete)
 #   make test URL=/a.html,/b.html           (plusieurs pages)
+#   make test SITEMAP=/sitemap.xml          (pages du plan XML du site)
+#   make test URL=/ EXPLORER=true           (pages trouvees en suivant les liens)
+# Theme annonce aux pages (prefers-color-scheme) : make test THEME=sombre
 URL      ?=
-A11Y_URL  = $(shell printf '%s' "$(URL)" | tr ',' '\n' | sed 's|^/|http://localhost:$(PORT)/|' | paste -sd, -)
+SITEMAP  ?=
+EXPLORER ?=
+THEME    ?= clair
+LISTE_PAGES = A11Y_URLS="$$(printf '%s' "$(URL)" | tr ',' ' ')" A11Y_SITEMAP="$(SITEMAP)" A11Y_EXPLORER="$(EXPLORER)" \
+	A11Y_BASE="http://localhost:$(PORT)" node liste-pages.js
 
-# Copie de pa11yci.json limitee aux pages de URL.
-CONFIG_URL = node -e "const c = require('./pa11yci.json'); c.urls = process.env.A11Y_URL.split(','); require('fs').writeFileSync('pa11yci-url.json', JSON.stringify(c, null, 2))"
+# Copie de pa11yci.json lue par pa11y-ci : les pages de A11Y_URL s'il y en a, et le theme.
+CONFIG_LANCEE = node -e "const c = require('./pa11yci.json'); \
+	if (process.env.A11Y_URL) c.urls = process.env.A11Y_URL.split(','); \
+	c.defaults.chromeLaunchConfig.args.push(require('./theme.js').argumentChromium()); \
+	require('fs').writeFileSync('pa11yci-lance.json', JSON.stringify(c, null, 2))"
 
 # Execute $(1) avec le serveur local : reutilise un serveur deja lance,
 # sinon le demarre puis l'arrete a la fin, quel que soit le resultat.
@@ -66,7 +76,8 @@ aide:
 	@echo "  make clean       supprime les rapports generes"
 	@echo "  make fclean      supprime aussi le Chrome de pa11y (relancer make chrome ensuite)"
 	@echo ""
-	@echo "Options : make test URL=/contact.html    make test PORT=8080    make chrome CHROME_VERSION=x.y.z"
+	@echo "Options : make test URL=/contact.html    make test SITEMAP=/sitemap.xml    make test URL=/ EXPLORER=true"
+	@echo "          make test THEME=sombre    make test PORT=8080    make chrome CHROME_VERSION=x.y.z"
 
 # Ne pas lancer avec sudo : Chrome serait installe dans /root au lieu de
 # votre dossier personnel. Le mot de passe est demande seulement pour npm -g.
@@ -89,12 +100,14 @@ pas-root:
 test:
 	@command -v pa11y-ci > /dev/null || { echo "pa11y-ci absent : lancez d'abord make installer"; exit 1; }
 	$(call avec_serveur, \
-		export A11Y_URL="$(A11Y_URL)"; CONFIG=pa11yci.json; \
-		if [ -n "$$A11Y_URL" ]; then $(CONFIG_URL) && CONFIG=pa11yci-url.json; echo "Test limite a : $$A11Y_URL"; fi; \
+		export A11Y_THEME="$(THEME)"; A11Y_URL=""; \
+		if [ -n "$(URL)$(SITEMAP)" ]; then A11Y_URL=$$($(LISTE_PAGES)) || exit 1; echo "Pages testees : $$A11Y_URL"; fi; \
+		export A11Y_URL; \
+		$(CONFIG_LANCEE) || exit 1; \
 		S=0; B=0; R=0; \
-		pa11y-ci --config $$CONFIG || S=$$?; \
+		pa11y-ci --config pa11yci-lance.json || S=$$?; \
 		node tests-bonus-chromium.js || B=$$?; \
-		node rgaa-report.js pa11y-report.json --json rgaa-summary.json --code || R=$$?; \
+		node rgaa-report.js pa11y-report.json --json rgaa-summary.json --html rapport-rgaa.html --txt rgaa-recapitulatif.txt --code || R=$$?; \
 		if [ $$S -ne 0 ] && [ $$S -ne 2 ]; then exit $$S; fi; \
 		if [ $$B -eq 1 ]; then exit 1; fi; \
 		exit $$R)
@@ -108,7 +121,7 @@ rapport:
 	@node rgaa-report.js pa11y-report.json
 
 clean:
-	rm -rf pa11y-html pa11y-report.json pa11yci-url.json rgaa-summary.json resultats.txt serveur.log capture-*.png
+	rm -rf pa11y-html pa11y-report.json pa11yci-lance.json rgaa-summary.json rapport-rgaa.html rgaa-recapitulatif.txt resultats.txt serveur.log capture-*.png
 
 fclean: clean
 	rm -rf ~/.cache/puppeteer/chrome/*$(CHROME_VERSION)

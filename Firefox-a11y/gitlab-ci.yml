@@ -1,13 +1,22 @@
 accessibilite_firefox:
   stage: test
   image: mcr.microsoft.com/playwright:v1.56.0-noble
+  # Pages : A11Y_URLS, A11Y_SITEMAP et A11Y_EXPLORER (voir liste-pages.js), sinon
+  # la liste de a11y-firefox.js. Theme annonce aux pages : A11Y_THEME, clair ou sombre.
+  variables:
+    A11Y_THEME: "clair"
   script:
     - npx --yes serve . -l 3000 &
     - npx --yes wait-on http://localhost:3000 --timeout 60000
     - cd Firefox-a11y
     - npm ci
+    - |
+      if [ -n "${A11Y_URLS:-}${A11Y_SITEMAP:-}" ]; then
+        A11Y_URL=$(A11Y_BASE="http://localhost:3000" node liste-pages.js) || exit 1
+        export A11Y_URL
+      fi
     - node a11y-firefox.js || A11Y_STATUS=$?
-    - node rgaa-report.js a11y-report.json --json rgaa-summary.json --code || RGAA_STATUS=$?
+    - node rgaa-report.js a11y-report.json --json rgaa-summary.json --html rapport-rgaa.html --txt rgaa-recapitulatif.txt --code || RGAA_STATUS=$?
     # 1 = panne (page injoignable, page 404, Firefox absent...) : job rouge.
     # 2 = anomalies dans le recapitulatif RGAA : job orange.
     - if [ "${A11Y_STATUS:-0}" -eq 1 ]; then exit 1; fi
@@ -20,4 +29,6 @@ accessibilite_firefox:
     paths:
       - Firefox-a11y/a11y-report.json
       - Firefox-a11y/rgaa-summary.json
+      - Firefox-a11y/rapport-rgaa.html
+      - Firefox-a11y/rgaa-recapitulatif.txt
     expire_in: 30 days

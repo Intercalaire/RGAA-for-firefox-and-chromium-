@@ -28,12 +28,19 @@ PORT    ?= 3000
 RACINE  ?= ..
 SERVEUR ?= npx --yes serve "$(RACINE)" -l $(PORT) --no-port-switching
 
-# Tester seulement certaines pages, sans toucher a la liste :
+# Tester d'autres pages que celles de a11y-firefox.js, sans toucher a la liste :
 #   make test URL=/contact.html             (page du serveur local)
 #   make test URL=https://exemple.gouv.fr/  (adresse complete)
 #   make test URL=/a.html,/b.html           (plusieurs pages)
+#   make test SITEMAP=/sitemap.xml          (pages du plan XML du site)
+#   make test URL=/ EXPLORER=true           (pages trouvees en suivant les liens)
+# Theme annonce aux pages (prefers-color-scheme) : make test THEME=sombre
 URL      ?=
-A11Y_URL  = $(shell printf '%s' "$(URL)" | tr ',' '\n' | sed 's|^/|http://localhost:$(PORT)/|' | paste -sd, -)
+SITEMAP  ?=
+EXPLORER ?=
+THEME    ?= clair
+LISTE_PAGES = A11Y_URLS="$$(printf '%s' "$(URL)" | tr ',' ' ')" A11Y_SITEMAP="$(SITEMAP)" A11Y_EXPLORER="$(EXPLORER)" \
+	A11Y_BASE="http://localhost:$(PORT)" node liste-pages.js
 
 # Demarre le serveur si besoin, execute la commande passee en parametre,
 # arrete le serveur et restitue le code de sortie de la commande.
@@ -63,7 +70,8 @@ aide:
 	@echo "  make clean       supprime les rapports generes"
 	@echo "  make fclean      supprime aussi node_modules (relancer make installer ensuite)"
 	@echo ""
-	@echo "Option : make test URL=/contact.html (une ou plusieurs pages, separees par des virgules)"
+	@echo "Options : make test URL=/contact.html    make test SITEMAP=/sitemap.xml    make test URL=/ EXPLORER=true"
+	@echo "          make test THEME=sombre"
 	@echo "Systeme non reconnu : make installer reessaie seul en mode $(PLATEFORME_SECOURS)"
 
 installer:
@@ -82,7 +90,11 @@ installer:
 
 test:
 	@[ -d node_modules ] || { echo "Dependances absentes : lancez d'abord make installer"; exit 1; }
-	$(call avec_serveur, A11Y_URL="$(A11Y_URL)" npm run --silent a11y)
+	$(call avec_serveur, \
+		export A11Y_THEME="$(THEME)"; A11Y_URL=""; \
+		if [ -n "$(URL)$(SITEMAP)" ]; then A11Y_URL=$$($(LISTE_PAGES)) || exit 1; echo "Pages testees : $$A11Y_URL"; fi; \
+		export A11Y_URL; \
+		npm run --silent a11y)
 
 fichier:
 	@$(MAKE) --no-print-directory test > resultats.txt 2>&1; S=$$?; \
@@ -92,7 +104,7 @@ rapport:
 	@node rgaa-report.js a11y-report.json
 
 clean:
-	rm -f a11y-report.json rgaa-summary.json resultats.txt serveur.log capture-*.png
+	rm -f a11y-report.json rgaa-summary.json rapport-rgaa.html rgaa-recapitulatif.txt resultats.txt serveur.log capture-*.png
 
 fclean: clean
 	rm -rf node_modules/

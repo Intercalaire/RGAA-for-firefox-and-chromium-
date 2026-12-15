@@ -1,6 +1,6 @@
 {
   "scripts": {
-    "a11y": "node a11y-firefox.js; S=$?; node rgaa-report.js --json rgaa-summary.json; exit $S"
+    "a11y": "node a11y-firefox.js; S=$?; node rgaa-report.js --json rgaa-summary.json --html rapport-rgaa.html --txt rgaa-recapitulatif.txt; exit $S"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",

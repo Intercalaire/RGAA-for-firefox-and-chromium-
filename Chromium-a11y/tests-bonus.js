@@ -23,6 +23,9 @@ const zlib = require('zlib');
 const MAX_TABULATIONS = 200;
 
 const MAX_IGNORES_CONSECUTIFS = 30;
+// Un champ de date ou d'heure natif garde le focus d'une partie a l'autre (jour, mois, annee,
+// heure, minute...) a chaque Tab. Au-dela de ces Tab sur le meme champ, il retient le focus.
+const MAX_PARTIES_D_UN_CHAMP = 10;
 
 // Largeur imposee par le critere 10.11 (equivaut a un zoom de 400 %).
 const LARGEUR_REFLOW = 320;
@@ -36,6 +39,13 @@ const MAX_MESURES_CAPTURE = 60;
 
 // Nombre maximal de composants de chaque type testes au clavier par page (7.3).
 const MAX_MOTIFS = 10;
+
+// Anomalies gardees par motif et par page pour les heuristiques qui se
+// repetent (paragraphes vides, consignes...) : au-dela, le rapport dit combien
+// d'autres existent, sans les lister.
+const MAX_PAR_MOTIF = 5;
+// Textes coupes au zoom (10.4) et a l'espacement du texte (10.12).
+const MAX_TEXTES_COUPES = 10;
 
 // Intitules de liens non explicites hors contexte (critere 6.1).
 const LIENS_VAGUES = [
@@ -52,6 +62,12 @@ const ALTS_SUSPECTS = [
 
 function pagePreparer() {
   window.__kitApparence = function (el) {
+    // Transitions CSS (couleur du contour, du fond...) menees a leur terme :
+    // l'apparence lue est celle que l'element garde, au repos comme au focus,
+    // et pas celle d'avant le debut de la transition.
+    if (document.getAnimations) {
+      document.getAnimations().forEach((a) => { if (a instanceof CSSTransition) a.finish(); });
+    }
     const traitVisible = (style, epaisseur) => style !== 'none' && style !== 'hidden' && parseFloat(epaisseur) > 0;
     const traits = (s) => {
       const contour = traitVisible(s.outlineStyle, s.outlineWidth)
@@ -62,18 +78,47 @@ function pagePreparer() {
         : 'aucune';
       return [contour, bordure('Top'), bordure('Bottom'), s.boxShadow, s.backgroundColor];
     };
+    // Traits d'un element et de ses pseudo-elements.
+    const avecPseudos = (e) => {
+      const res = traits(getComputedStyle(e));
+      ['::before', '::after'].forEach((pseudo) => {
+        const p = getComputedStyle(e, pseudo);
+        if (p.content !== 'none') res.push(...traits(p), p.opacity);
+      });
+      return res;
+    };
+    // Element que l'on ne voit pas : transparent (lui ou un parent) ou reduit
+    // a un pixel, comme le champ natif cache d'une case a cocher personnalisee.
+    // Son propre contour de focus, celui du navigateur compris, ne se voit pas.
+    const invisible = (e, r) => {
+      if (r.width <= 1 || r.height <= 1) return true;
+      for (let p = e; p; p = p.parentElement) {
+        if (parseFloat(getComputedStyle(p).opacity) === 0) return true;
+      }
+      return false;
+    };
+    // Element fixe a l'ecran (ou colle en haut) : sa place dans l'ecran ne bouge
+    // pas quand la page defile, sa place dans la page si. On garde la premiere,
+    // pour qu'un defilement ne passe pas pour un indicateur de focus.
+    const fixe = (e) => {
+      for (let p = e; p; p = p.parentElement) {
+        if (['fixed', 'sticky'].includes(getComputedStyle(p).position)) return true;
+      }
+      return false;
+    };
     const s = getComputedStyle(el);
     const r = el.getBoundingClientRect();
-    const apparence = [
-      ...traits(s), s.color, s.textDecorationLine, s.opacity, s.transform, s.clipPath, s.visibility,
-      Math.round(r.top + window.scrollY), Math.round(r.left + window.scrollX),
+    const [dy, dx] = fixe(el) ? [0, 0] : [window.scrollY, window.scrollX];
+    const apparence = invisible(el, r) ? ['invisible'] : [
+      ...avecPseudos(el), s.color, s.textDecorationLine, s.opacity, s.transform, s.clipPath, s.visibility,
+      Math.round(r.top + dy), Math.round(r.left + dx),
       Math.round(r.width), Math.round(r.height)
     ];
-    // Indicateur porte par un pseudo-element ou par un parent (:focus-within), comme les cartes DSFR.
-    ['::before', '::after'].forEach((pseudo) => {
-      const p = getComputedStyle(el, pseudo);
-      if (p.content !== 'none') apparence.push(...traits(p), p.opacity);
-    });
+    // Indicateur porte par le label du champ ou par l'element qui le suit
+    // (input:focus + label::before), comme les cases a cocher DSFR.
+    new Set([...(el.labels || []), el.nextElementSibling].filter(Boolean))
+      .forEach((voisin) => apparence.push(...avecPseudos(voisin)));
+    // Indicateur porte par un parent (:focus-within), comme les cartes DSFR.
     let parent = el.parentElement;
     for (let i = 0; parent && parent !== document.body && i < 5; i++, parent = parent.parentElement) {
       apparence.push(...traits(getComputedStyle(parent)));
@@ -82,14 +127,103 @@ function pagePreparer() {
   };
 
   window.__kitCouleurs = (function () {
+    // Toute couleur calculee (rgb, lab, lch, oklab, oklch, color(...)) est
+    // ramenee en sRGB 0-255, ecretee au gamut sRGB comme sur un ecran courant.
+    const produit = (m, v) => m.map((ligne) => ligne[0] * v[0] + ligne[1] * v[1] + ligne[2] * v[2]);
+    const XYZ65_SRGB = [
+      [3.2409699419045226, -1.537383177570094, -0.4986107602930034],
+      [-0.9692436362808796, 1.8759675015077202, 0.04155505740717559],
+      [0.05563007969699366, -0.20397695888897652, 1.0569715142428786]
+    ];
+    const XYZ50_XYZ65 = [
+      [0.955473421488075, -0.02309845494876471, 0.06325924320057072],
+      [-0.0283697093338637, 1.0099953980813041, 0.021041441191917323],
+      [0.012314014864481998, -0.020507649298898964, 1.330365926242124]
+    ];
+    const depuisXyz65 = (v) => produit(XYZ65_SRGB, v);
+    const depuisXyz50 = (v) => depuisXyz65(produit(XYZ50_XYZ65, v));
+    const signe = (f) => (v) => Math.sign(v) * f(Math.abs(v));
+    const lineaireSrgb = signe((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    const gammaSrgb = (v) => (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055);
+    // Espace RGB : courbe de transfert, puis matrice vers XYZ (D65 ou D50).
+    const espaceRgb = (transfert, matrice, versSrgb) => (v) => versSrgb(produit(matrice, v.map(transfert)));
+    const REC2020_A = 1.09929682680944;
+    const ESPACES = {
+      'srgb-linear': (v) => v,
+      srgb: (v) => v.map(lineaireSrgb),
+      'display-p3': espaceRgb(lineaireSrgb, [
+        [0.4865709486482162, 0.26566769316909306, 0.1982172852343625],
+        [0.2289745640697488, 0.6917385218365064, 0.079286914093745],
+        [0, 0.04511338185890264, 1.043944368900976]
+      ], depuisXyz65),
+      'a98-rgb': espaceRgb(signe((v) => v ** (563 / 256)), [
+        [0.5766690429101305, 0.1855582379065463, 0.1882286462349947],
+        [0.29734497525053605, 0.6273635662554661, 0.0752914584939979],
+        [0.02703136138641234, 0.07068885253582723, 0.9913375368376388]
+      ], depuisXyz65),
+      'prophoto-rgb': espaceRgb(signe((v) => (v <= 16 / 512 ? v / 16 : v ** 1.8)), [
+        [0.7977666449006423, 0.13518129740053308, 0.0313477341283922],
+        [0.2880748288194013, 0.711835234241873, 0.00008993693872564],
+        [0, 0, 0.8251046025104602]
+      ], depuisXyz50),
+      rec2020: espaceRgb(signe((v) => (v < 0.081242858298635 ? v / 4.5 : ((v + REC2020_A - 1) / REC2020_A) ** (1 / 0.45))), [
+        [0.6369580483012914, 0.14461690358620832, 0.1688809751641721],
+        [0.2627002120112671, 0.6779980715188708, 0.05930171646986196],
+        [0, 0.028072693049087428, 1.060985057710791]
+      ], depuisXyz65),
+      xyz: depuisXyz65,
+      'xyz-d65': depuisXyz65,
+      'xyz-d50': depuisXyz50
+    };
+    const polaire = (vers) => ([l, c, h]) => vers([l, c * Math.cos(h * Math.PI / 180), c * Math.sin(h * Math.PI / 180)]);
+    const lab = ([l, a, b]) => {
+      const K = 24389 / 27;
+      const E = 216 / 24389;
+      const fy = (l + 16) / 116;
+      const inverse = (f) => (f ** 3 > E ? f ** 3 : (116 * f - 16) / K);
+      const blanc = [0.3457 / 0.3585, 1, (1 - 0.3457 - 0.3585) / 0.3585];
+      const xyz = [inverse(a / 500 + fy), l > K * E ? fy ** 3 : l / K, inverse(fy - b / 200)];
+      return depuisXyz50(xyz.map((v, i) => v * blanc[i]));
+    };
+    const oklab = ([l, a, b]) => produit([
+      [4.0767416621, -3.3077115913, 0.2309699292],
+      [-1.2684380046, 2.6097574011, -0.3413193965],
+      [-0.0041960863, -0.7034186147, 1.707614701]
+    ], [
+      l + 0.3963377774 * a + 0.2158037573 * b,
+      l - 0.1055613458 * a - 0.0638541728 * b,
+      l - 0.0894841775 * a - 1.291485548 * b
+    ].map((v) => v ** 3));
+    // Fonctions de couleur : conversion vers sRGB lineaire et valeurs de
+    // reference des pourcentages (les trois composantes).
+    const FONCTIONS = {
+      lab: [lab, [100, 125, 125]],
+      lch: [polaire(lab), [100, 150, 1]],
+      oklab: [oklab, [1, 0.4, 0.4]],
+      oklch: [polaire(oklab), [1, 0.4, 1]]
+    };
+    const MOTIF = /\b(?:rgba?|color|lab|lch|oklab|oklch)\([^)]*\)/g;
     const lire = (c) => {
       if (!c || c === 'transparent') return [0, 0, 0, 0];
-      const n = (c.match(/-?[\d.]+%?/g) || []).map((v) => (v.endsWith('%') ? parseFloat(v) / 100 : Number(v)));
-      const alpha = n.length > 3 ? n[3] : 1;
-      if (c.startsWith('rgb') && n.length >= 3) return [n[0], n[1], n[2], alpha];
-      if (c.startsWith('color(srgb') && n.length >= 3) return [n[0] * 255, n[1] * 255, n[2] * 255, alpha];
-      return null;
+      const forme = /^(rgba?|color|lab|lch|oklab|oklch)\(\s*([^)]*)\)$/.exec(c.trim());
+      if (!forme) return null;
+      let mots = forme[2].split(/[\s,/]+/).filter(Boolean);
+      const espace = forme[1] === 'color' ? mots.shift() : null;
+      if (mots.length < 3) return null;
+      const valeur = (mot, reference) => {
+        if (mot === 'none') return 0;
+        const n = parseFloat(mot);
+        return mot.endsWith('%') ? n / 100 * reference : n;
+      };
+      const alpha = mots.length > 3 ? Math.min(1, Math.max(0, valeur(mots[3], 1))) : 1;
+      mots = mots.slice(0, 3);
+      if (forme[1].startsWith('rgb')) return mots.map((m) => valeur(m, 255)).concat(alpha);
+      const [conversion, references] = espace ? [ESPACES[espace], [1, 1, 1]] : FONCTIONS[forme[1]];
+      if (!conversion) return null;
+      const lineaire = conversion(mots.map((m, i) => valeur(m, references[i])));
+      return lineaire.map((v) => 255 * gammaSrgb(Math.min(1, Math.max(0, v)))).concat(alpha);
     };
+    const extraire = (texte) => (texte.match(MOTIF) || []).map(lire);
     const melanger = (haut, bas) => {
       const a = haut[3];
       return [0, 1, 2].map((i) => haut[i] * a + bas[i] * (1 - a)).concat(1);
@@ -107,6 +241,20 @@ function pagePreparer() {
     // Image de fond tres fine (soulignement des liens DSFR) : ce n'est pas un fond.
     const filet = (s) => s.backgroundSize.split(',')
       .every((t) => t.trim().split(/\s+/).some((v) => /^(0(px|%)?|[0-2](\.\d+)?px)$/.test(v)));
+    // Fond peint par le navigateur sous une page sans fond : la couleur systeme
+    // Canvas, qui suit le color-scheme de la page (sombre en theme sombre).
+    let peinte = null;
+    const toile = () => {
+      if (!peinte) {
+        const sonde = document.createElement('div');
+        sonde.style.cssText = 'position:absolute;width:0;height:0;background-color:Canvas';
+        document.documentElement.appendChild(sonde);
+        const c = lire(getComputedStyle(sonde).backgroundColor);
+        sonde.remove();
+        peinte = c && c[3] >= 1 ? c : [255, 255, 255, 1];
+      }
+      return peinte;
+    };
     const fond = (el) => {
       const couches = [];
       for (let e = el; e; e = e.parentElement) {
@@ -117,9 +265,9 @@ function pagePreparer() {
         if (c[3] > 0) couches.push(c);
         if (c[3] >= 1) break;
       }
-      return couches.reduceRight((res, c) => melanger(c, res), [255, 255, 255, 1]);
+      return couches.reduceRight((res, c) => melanger(c, res), toile());
     };
-    return { lire, melanger, ratio, fond };
+    return { lire, extraire, melanger, ratio, fond };
   })();
 
   window.__kitSelecteur = function (el) {
@@ -185,6 +333,8 @@ function pageEtatFocus() {
     contexte: el.outerHTML.slice(0, 250),
     // Une fenetre modale ouverte a le droit de retenir le focus.
     dansModale: !!el.closest('[aria-modal="true"], dialog[open]'),
+    // Champ en plusieurs parties, que Tab parcourt sans le quitter.
+    enParties: el.matches('input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"], input[type="week"]'),
     // Dernier element atteignable : y rester apres Tab est la fin du parcours,
     // pas un piege. Firefox sans interface garde le focus dessus, sans aucun
     // evenement, car il n'a pas de barre d'adresse ou l'envoyer.
@@ -521,11 +671,14 @@ function pageTestsStructure() {
   });
 
   // 9.3
-  const PUCE = /^([-\u2013\u2014\u2022\u25aa\u25cf*]|\d+[.)])\s+\S/;
+  // Le tiret cadratin n'est pas une puce : il ouvre les repliques d'un dialogue.
+  const PUCE = /^([-\u2013\u2022\u25aa\u25cf*]|\d+[.)])\s+\S/;
+  // Deja une liste (ARIA comprise), du code, ou un texte que l'utilisateur saisit.
+  const HORS_FAUSSE_LISTE = 'ul, ol, dl, [role="list"], [role="listitem"], pre, [contenteditable=""], [contenteditable="true"]';
   const vusListe = new Set();
   document.querySelectorAll('p, div').forEach((el) => {
-    if (vusListe.has(el) || masque(el) || el.closest('ul, ol, dl')) return;
-    if (el.tagName === 'DIV' && el.querySelector('p, div, ul, ol, table')) return;
+    if (vusListe.has(el) || masque(el) || el.closest(HORS_FAUSSE_LISTE)) return;
+    if (el.tagName === 'DIV' && el.querySelector('p, div, ul, ol, table, pre')) return;
     const lignes = (el.innerText || '').split('\n').map(texte).filter(Boolean);
     if (lignes.filter((l) => PUCE.test(l)).length >= 2) {
       ajouter('kit-fausse-liste', 'warning', 'Lignes commencant par des puces ou des numeros : utiliser ul ou ol', el);
@@ -623,7 +776,15 @@ function pageTestsStructure() {
   });
 
   // 11.10, 11.13
-  const PERSONNEL = /\b(nom|prenom|name|firstname|lastname|surname|family name|given name|username|e ?mail|courriel|mel|tel|telephone|phone|mobile|portable|adresse|address|rue|street|code postal|postal|zip|cp|ville|city|commune|pays|country|naissance|birthday|bday|organisation|entreprise|societe|company|organization)\b/;
+  const MOTS_PERSONNELS = 'nom|prenom|name|firstname|lastname|surname|family name|given name|username|e ?mail|courriel|mel|tel|telephone|phone|mobile|portable|adresse|address|rue|street|code postal|postal|zip|cp|ville|city|commune|pays|country|naissance|birthday|bday|organisation|entreprise|societe|company|organization';
+  const PERSONNEL = new RegExp(`\\b(${MOTS_PERSONNELS})\\b`);
+  // Donnee rattachee par son etiquette a autre chose que l'utilisateur (nom de
+  // l'armoire, e-mail du site, nom du titulaire) : hors du critere 11.13.
+  // Les complements qui designent encore l'utilisateur (nom de famille, adresse
+  // de livraison...) ne l'en sortent pas.
+  const DE_L_UTILISATEUR = 'famille|usage|naissance|jeune fille|utilisateur|connexion|domicile|residence|livraison|facturation|messagerie|courriel';
+  const AUTRE_SUJET = new RegExp(`\\b(${MOTS_PERSONNELS})s? (du|des|de|d['\u2019]) ?(?!(la |l['\u2019])?(${DE_L_UTILISATEUR})\\b)[a-z]`);
+  const mots = (t) => normal(t).replace(/[_\-.]/g, ' ');
   const obligatoiresGlobal = /tous les champs sont obligatoires|sauf mention contraire/.test(normal(document.body.innerText));
   // Cas particulier 11.10 : formulaire a un seul champ, ou qui signale ses champs facultatifs.
   const casParticulier1110 = (champ) => {
@@ -655,7 +816,8 @@ function pageTestsStructure() {
       }
     }
     if (type === 'checkbox' || type === 'radio' || champ.tagName === 'TEXTAREA' || champ.hasAttribute('autocomplete')) return;
-    const indices = normal([nom, champ.name, champ.id, champ.getAttribute('placeholder')].join(' ')).replace(/[_\-.]/g, ' ');
+    if (AUTRE_SUJET.test(mots(nom))) return;
+    const indices = mots([nom, champ.name, champ.id, champ.getAttribute('placeholder')].join(' '));
     if (type === 'email' || type === 'tel' || PERSONNEL.test(indices)) {
       ajouter('kit-autocomplete', 'warning', 'Champ de donnees personnelles sans attribut autocomplete', champ);
     }
@@ -890,13 +1052,13 @@ function pageTestsMotifs() {
     });
   });
 
-  // 7.1 boutons qui deplient un contenu
-  document.querySelectorAll('[aria-expanded][aria-controls]').forEach((bouton) => {
+  // 7.1 boutons qui deplient un contenu. Comme axe, un contenu ferme peut n'etre cree
+  // qu'a son ouverture (Select, Popover, Accordion de shadcn/ui, Radix) : seul un
+  // bouton ouvert exige sa cible.
+  document.querySelectorAll('[aria-expanded="true"][aria-controls]').forEach((bouton) => {
     if (masque(bouton) || bouton.getAttribute('role') === 'tab') return;
     if (parIds(bouton.getAttribute('aria-controls')).some((c) => !c)) {
-      const ouvert = bouton.getAttribute('aria-expanded') === 'true';
-      ajouter('kit-motif-aria', ouvert ? 'error' : 'warning', 'aria-controls pointe vers un element inexistant'
-        + (ouvert ? '' : ' (il est peut-etre cree a l\'ouverture)'), bouton);
+      ajouter('kit-motif-aria', 'error', 'aria-controls pointe vers un element inexistant', bouton);
     }
   });
 
@@ -1005,7 +1167,7 @@ function pageTestsComposants() {
       }
     });
     if (s.boxShadow !== 'none') {
-      (s.boxShadow.match(/(rgba?|color)\([^)]*\)/g) || []).forEach((c) => couleurs.push(C.lire(c)));
+      couleurs.push(...C.extraire(s.boxShadow));
     }
     const meilleur = Math.max(...couleurs.map((c) => contraste(c, autour)));
     if (meilleur < 3) {
@@ -1117,7 +1279,6 @@ function pageTestReflow() {
 
   const fautifs = [];
   for (const el of document.querySelectorAll('body *')) {
-    if (fautifs.length >= 5) break;
     const r = el.getBoundingClientRect();
     if (r.width < 1 || r.height < 1 || !depasse(el)) continue;
     if (el.parentElement !== document.body && depasse(el.parentElement)) continue;
@@ -1130,12 +1291,30 @@ function pageTestReflow() {
     const exception = el.closest(EXCEPTIONS) !== null;
     return {
       code: 'kit-reflow-320',
+      plafond: 'reflow',
       type: exception ? 'warning' : 'error',
       message: 'A ' + largeur + ' px de large, la page defile horizontalement a cause de cet element'
         + (exception ? ' (tableau, image ou code : verifier s\'il s\'agit d\'une exception)' : ''),
       selector: window.__kitSelecteur(el),
       context: el.outerHTML.slice(0, 250)
     };
+  });
+}
+
+// Garde les max premieres anomalies de chaque motif (champ plafond) et ajoute
+// a la derniere gardee le nombre d'anomalies tues. Sans motif, rien n'est
+// plafonne. Le champ plafond est retire.
+function plafonner(anomalies, max) {
+  const totaux = {};
+  anomalies.forEach((a) => { if (a.plafond) totaux[a.plafond] = (totaux[a.plafond] || 0) + 1; });
+  const vus = {};
+  return anomalies.flatMap(({ plafond, ...a }) => {
+    if (!plafond) return [a];
+    vus[plafond] = (vus[plafond] || 0) + 1;
+    if (vus[plafond] > max) return [];
+    const reste = totaux[plafond] - max;
+    if (vus[plafond] < max || reste <= 0) return [a];
+    return [{ ...a, message: a.message + ' (et ' + reste + ' autre' + (reste > 1 ? 's' : '') + ' du meme type sur la page)' }];
   });
 }
 
@@ -1156,6 +1335,7 @@ async function parcourirAuClavier(page) {
   const anomalies = [];
   const ordre = [];
   let ignores = 0;
+  let parties = 0;
 
   for (let i = 0; i < MAX_TABULATIONS; i++) {
     await page.keyboard.press('Tab');
@@ -1169,6 +1349,8 @@ async function parcourirAuClavier(page) {
     ignores = 0;
 
     if (ordre.includes(etat.id)) {
+      // Partie suivante du champ de date ou d'heure : le parcours continue.
+      if (etat.enParties && etat.id === ordre[ordre.length - 1] && ++parties < MAX_PARTIES_D_UN_CHAMP) continue;
       const bloque = etat.id === ordre[ordre.length - 1] && ordre.length > 1;
       if (bloque && etat.dernier) break;
       const tourComplet = !bloque && etat.id === ordre[0];
@@ -1185,6 +1367,7 @@ async function parcourirAuClavier(page) {
       }
       break;
     }
+    parties = 0;
     ordre.push(etat.id);
 
     if (!etat.visible) {
@@ -1490,19 +1673,22 @@ async function testerEspacement(page) {
     return new Promise((r) => setTimeout(r, 300));
   }, { css: STYLE_ESPACEMENT });
   const apres = await page.evaluate(pageTexteCoupe, 'apres');
-  return apres.filter((c) => !avant[c.id]).slice(0, 10).map((c) => versFormatPa11y({
-    code: 'kit-espacement',
-    type: 'error',
-    message: 'Texte coupe quand les espacements du texte sont augmentes (interligne 1,5, lettres 0,12, mots 0,16, paragraphes 2)',
-    selector: c.selecteur,
-    context: c.contexte
+  return textesCoupes(avant, apres, 'kit-espacement',
+    'Texte coupe quand les espacements du texte sont augmentes (interligne 1,5, lettres 0,12, mots 0,16, paragraphes 2)');
+}
+
+// Textes coupes apres un changement (espacement, zoom), absents avant : erreurs plafonnees.
+function textesCoupes(avant, apres, code, message) {
+  const coupes = apres.filter((c) => !avant[c.id]).map((c) => ({
+    code, type: 'error', message, plafond: code, selector: c.selecteur, context: c.contexte
   }));
+  return plafonner(coupes, MAX_TEXTES_COUPES).map(versFormatPa11y);
 }
 
 async function testerReflow(page) {
   const avant = await changerLargeur(page, { width: LARGEUR_REFLOW, height: 800 });
   try {
-    return (await page.evaluate(pageTestReflow)).map(versFormatPa11y);
+    return plafonner(await page.evaluate(pageTestReflow), MAX_PAR_MOTIF).map(versFormatPa11y);
   } finally {
     await changerLargeur(page, avant || { width: 1280, height: 1024 });
   }
@@ -1665,6 +1851,27 @@ function pageRequalifier(liste) {
     const arrondi = (v) => Math.round(v * 100) / 100;
     return { min: arrondi(Math.min(...ratios)), max: arrondi(Math.max(...ratios)), seuil };
   };
+  // Mesure faite a la fin des animations qui ont une fin (apparition en fondu
+  // au chargement) portees par l'element ou un parent : axe a pu le mesurer au
+  // milieu. Celles qui ne sont pas encore finies y sont menees, puis reprennent
+  // la ou elles en etaient, pour les tests qui suivent. null si aucune
+  // animation de ce genre.
+  const aLaFinDesAnimations = (el, mesure) => {
+    const liees = (document.getAnimations ? document.getAnimations() : []).filter((a) => a.effect && a.effect.target
+      && (a.effect.target === el || a.effect.target.contains(el)) && a.effect.getComputedTiming().endTime !== Infinity);
+    if (liees.length === 0) return null;
+    const enCours = liees.filter((a) => a.playState !== 'finished');
+    const etats = enCours.map((a) => [a.currentTime, a.playState]);
+    enCours.forEach((a) => a.finish());
+    try {
+      return mesure(el);
+    } finally {
+      enCours.forEach((a, i) => {
+        a.currentTime = etats[i][0];
+        if (etats[i][1] === 'running') a.play();
+      });
+    }
+  };
   let captures = 0;
   const resultat = liste.map(({ code, message, selector, runner, type }) => {
     const htmlcs = runner === 'htmlcs' || /^WCAG2/.test(code);
@@ -1692,6 +1899,12 @@ function pageRequalifier(liste) {
     }
     // 3.2 : texte d'un element d'interface sur lequel aucune action n'est possible.
     if (/color-contrast|1_4_3|1_4_6/.test(code) && inactif(el)) return { nonApplicable: 'composant inactif' };
+    if (/color-contrast|1_4_3|1_4_6/.test(code)) {
+      const m = aLaFinDesAnimations(el, mesurer);
+      if (m && !m.bloque && !m.capture && m.min >= m.seuil) {
+        return { nonApplicable: 'contraste suffisant une fois l\'animation terminee, mesure par le kit' };
+      }
+    }
     if (!htmlcs || el.closest('head') || el === document.documentElement || el === document.body) return null;
     // 5.8.1 : seuls ces elements et attributs sont interdits dans un tableau de mise en forme.
     if (/F92/.test(code) && el.tagName === 'TABLE') {
@@ -1976,8 +2189,8 @@ async function testerNavigation(page) {
 // 10.9, 3.1, 11.10.5, 10.14
 function pageTestsComplements() {
   const anomalies = [];
-  const ajouter = (code, type, message, el) => anomalies.push({
-    code, type, message, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
+  const ajouter = (code, type, message, el, plafond) => anomalies.push({
+    code, type, message, plafond, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
   });
   const masque = (el) => el.closest('[aria-hidden="true"]') || el.getClientRects().length === 0
     || getComputedStyle(el).visibility === 'hidden';
@@ -1995,18 +2208,16 @@ function pageTestsComplements() {
     ['kit-forme-position', new RegExp(mot(OBJET) + '[^.!?]{0,30}?' + mot(POSITION + '|' + FORME), 'iu')],
     ['kit-couleur-texte', new RegExp(mot(OBJET + '|' + ACTION) + '[^.!?]{0,30}?' + mot('en (?:' + COULEUR + ')|de couleur (?:' + COULEUR + ')|(?:' + COULEUR + ')'), 'iu')]
   ];
-  const vus = { 'kit-forme-position': 0, 'kit-couleur-texte': 0 };
   document.querySelectorAll('p, li, td, th, dd, dt, label, legend, caption, figcaption, span, div, strong, em').forEach((el) => {
     if (masque(el) || el.closest('script, style, noscript, svg')) return;
     const propre = texte(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' '));
     if (propre.length < 12) return;
     for (const [code, motif] of regles) {
       const trouve = motif.exec(propre);
-      if (!trouve || vus[code] >= 5) continue;
-      vus[code] += 1;
+      if (!trouve) continue;
       ajouter(code, 'warning', code === 'kit-couleur-texte'
         ? 'Consigne qui semble reposer sur la couleur seule (« ' + trouve[0] + ' ») : verifier qu\'une autre indication existe'
-        : 'Consigne qui semble reposer sur la forme ou la position (« ' + trouve[0] + ' ») : verifier qu\'une autre indication existe', el);
+        : 'Consigne qui semble reposer sur la forme ou la position (« ' + trouve[0] + ' ») : verifier qu\'une autre indication existe', el, code);
       break;
     }
   });
@@ -2050,19 +2261,17 @@ function pageTestsComplements() {
     if (p === 'max-height' || p === 'height') return v !== '0' && v !== '0px';
     return p === 'clip' || p === 'clip-path' || p === 'content';
   });
-  let survols = 0;
   regleCss.forEach((r) => {
     r.selectorText.split(',').map((x) => x.trim()).forEach((sel) => {
       const i = sel.indexOf(':hover');
-      if (i < 0 || survols >= 5) return;
+      if (i < 0) return;
       // Contenu additionnel : un autre element (descendant, voisin) ou un pseudo-element.
       if (!/^(\s|>|\+|~|::?(before|after))/.test(sel.slice(i + 6)) || !revele(r.style)) return;
       if ([':focus', ':focus-within', ':focus-visible'].some((f) => selecteurs.has(sel.replace(':hover', f)))) return;
       let declencheur = null;
       try { declencheur = document.querySelector(sel.slice(0, i) || '*'); } catch (e) { return; }
       if (!declencheur || masque(declencheur)) return;
-      survols += 1;
-      ajouter('kit-survol-seul', 'warning', 'Contenu qui apparait au survol (' + sel.slice(0, 80) + ') sans regle equivalente au focus clavier : verifier qu\'il apparait aussi au clavier', declencheur);
+      ajouter('kit-survol-seul', 'warning', 'Contenu qui apparait au survol (' + sel.slice(0, 80) + ') sans regle equivalente au focus clavier : verifier qu\'il apparait aussi au clavier', declencheur, 'survol');
     });
   });
 
@@ -2109,8 +2318,8 @@ function pageTestsComplements() {
 // 10.5 et 8.9
 function pagePresentation() {
   const anomalies = [];
-  const ajouter = (code, type, message, el) => anomalies.push({
-    code, type, message, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
+  const ajouter = (code, type, message, el, plafond) => anomalies.push({
+    code, type, message, plafond, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
   });
   const visible = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden'
     && !el.closest('[aria-hidden="true"]');
@@ -2214,12 +2423,10 @@ function pagePresentation() {
     if (blocs.size <= 5) ajouter('kit-presentation', 'error', 'Paragraphes simules avec plusieurs balises <br> a la suite au lieu de balises <p>', bloc);
   });
   // 8.9 : paragraphes vides servant d'espacement.
-  let vides = 0;
   document.querySelectorAll('p').forEach((p) => {
     if (p.textContent.replace(/[\s ]/g, '') || p.querySelector('img, svg, input, select, textarea, button, iframe, video, audio, canvas, object')) return;
-    if (!visible(p) || p.getBoundingClientRect().height < 4 || vides >= 5) return;
-    vides += 1;
-    ajouter('kit-presentation', 'warning', 'Paragraphe vide qui sert d\'espacement : utiliser les marges CSS', p);
+    if (!visible(p) || p.getBoundingClientRect().height < 4) return;
+    ajouter('kit-presentation', 'warning', 'Paragraphe vide qui sert d\'espacement : utiliser les marges CSS', p, 'paragraphe-vide');
   });
   // 8.9 : blockquote employe pour mettre en retrait un contenu qui n'est pas une citation.
   document.querySelectorAll('blockquote').forEach((q) => {
@@ -2376,8 +2583,8 @@ async function testerContenusAdditionnels(page) {
 // 4.1, 4.7, 8.7, 7.5 : points a verifier a la main.
 function pageTestsAVerifier() {
   const anomalies = [];
-  const ajouter = (code, message, el) => anomalies.push({
-    code, type: 'warning', message, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
+  const ajouter = (code, message, el, plafond) => anomalies.push({
+    code, type: 'warning', message, plafond, selector: window.__kitSelecteur(el), context: el.outerHTML.slice(0, 250)
   });
   const visible = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden'
     && !el.closest('[aria-hidden="true"]');
@@ -2431,9 +2638,8 @@ function pageTestsAVerifier() {
   const listes = Object.fromEntries(Object.entries(MOTS).map(([l, m]) => [l, new Set(m.split(' '))]));
   const langPage = (document.documentElement.getAttribute('lang') || '').toLowerCase().slice(0, 2);
   if (listes[langPage]) {
-    let vus = 0;
     document.querySelectorAll('p, li, blockquote, q, td, th, h1, h2, h3, h4, h5, h6, figcaption, dd, dt, label, button, a, span, em, strong, cite').forEach((el) => {
-      if (vus >= 5 || !visible(el) || el.closest('code, pre, script, style, svg, [translate="no"]')) return;
+      if (!visible(el) || el.closest('code, pre, script, style, svg, [translate="no"]')) return;
       const propre = texte(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' '));
       const mots = propre.toLowerCase().match(/[\p{L}']+/gu) || [];
       if (mots.length < 6) return;
@@ -2449,8 +2655,7 @@ function pageTestsAVerifier() {
       if (!langue || meilleur < 3 || meilleur / mots.length < 0.2 || propres > Math.max(1, mots.length * 0.05)) return;
       const declaree = (el.closest('[lang]') || document.documentElement).getAttribute('lang').toLowerCase().slice(0, 2);
       if (declaree !== langPage) return;
-      vus += 1;
-      ajouter('kit-changement-langue', 'Passage qui semble ecrit dans une autre langue (' + langue + ') sans attribut lang : verifier le changement de langue', el);
+      ajouter('kit-changement-langue', 'Passage qui semble ecrit dans une autre langue (' + langue + ') sans attribut lang : verifier le changement de langue', el, 'langue');
     });
   }
 
@@ -2462,19 +2667,57 @@ function pageTestsAVerifier() {
     [c.getAttribute('aria-describedby'), c.getAttribute('aria-errormessage')].join(' ').split(/\s+/)
       .forEach((id) => { const d = id && document.getElementById(id); if (d) decrits.add(d); });
   });
-  let statuts = 0;
   document.querySelectorAll('[class], [id]').forEach((el) => {
-    if (statuts >= 5 || !visible(el) || !texte(el.textContent) || annonce(el)) return;
+    if (!visible(el) || !texte(el.textContent) || annonce(el)) return;
     if (!STATUT.test(String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className) + ' ' + el.id)) return;
     if (el.parentElement && el.parentElement.closest('[data-kit-statut]')) return;
     if (decrits.has(el) || el.matches('a, button, input, select, textarea, label, nav, header, footer, main, form, html, body')) return;
     if (texte(el.textContent).length > 300) return;
     el.setAttribute('data-kit-statut', '');
-    statuts += 1;
-    ajouter('kit-message-statut', 'Zone qui ressemble a un message de statut (classe ou identifiant) sans role="status", role="alert" ni aria-live : verifier qu\'elle est annoncee', el);
+    ajouter('kit-message-statut', 'Zone qui ressemble a un message de statut (classe ou identifiant) sans role="status", role="alert" ni aria-live : verifier qu\'elle est annoncee', el, 'statut');
   });
   document.querySelectorAll('[data-kit-statut]').forEach((el) => el.removeAttribute('data-kit-statut'));
   return anomalies;
+}
+
+// Les tests qui actionnent la page (raccourcis, listes, composants) n'ecrivent rien sur le
+// site teste : ce seraient de vraies modifications.
+// Envois de formulaire et requetes autres que de lecture (POST, PUT, DELETE...) sont
+// bloques et comptes dans window.__kitEnvois. A installer apres chaque chargement de page.
+function pageBloquerEnvois() {
+  if (window.__kitEnvois !== undefined) return true;
+  window.__kitEnvois = 0;
+  const bloquer = () => { window.__kitEnvois += 1; };
+  const lecture = (methode) => /^(GET|HEAD|OPTIONS)$/i.test(methode || 'GET');
+  document.addEventListener('submit', (e) => { bloquer(); e.preventDefault(); }, true);
+  HTMLFormElement.prototype.submit = bloquer;
+  HTMLFormElement.prototype.requestSubmit = bloquer;
+  const lire = window.fetch;
+  window.fetch = function (ressource, options) {
+    const methode = (options && options.method) || (ressource instanceof Request ? ressource.method : 'GET');
+    if (lecture(methode)) return lire.apply(this, arguments);
+    bloquer();
+    return Promise.reject(new TypeError('Envoi bloque par le kit a11y'));
+  };
+  const ouvrir = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (methode) {
+    this.__kitMethode = methode;
+    return ouvrir.apply(this, arguments);
+  };
+  const envoyer = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function () {
+    if (lecture(this.__kitMethode)) return envoyer.apply(this, arguments);
+    bloquer();
+  };
+  if (navigator.sendBeacon) navigator.sendBeacon = () => { bloquer(); return false; };
+  return true;
+}
+
+// Recharge la page testee apres qu'une action l'a quittee, preparee et protegee comme au depart.
+async function revenirSurLaPage(page, adresse) {
+  await page.goto(adresse);
+  await page.evaluate(pagePreparer);
+  await page.evaluate(pageBloquerEnvois);
 }
 
 // 12.10 : raccourcis clavier a une seule touche, le focus etant sur la page.
@@ -2492,6 +2735,7 @@ function pageRaccourci(action) {
   if (action === 'etat') {
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
     window.__kitMutations = 0;
+    window.__kitEnvois = 0;
     return { adresse: location.href, x: scrollX, y: scrollY };
   }
   // Evenements clavier envoyes par le kit : seul le code du site y reagit, pas le navigateur
@@ -2518,7 +2762,7 @@ function pageRaccourci(action) {
     return true;
   }
   const actif = document.activeElement;
-  return { adresse: location.href, x: scrollX, y: scrollY, mutations: window.__kitMutations,
+  return { adresse: location.href, x: scrollX, y: scrollY, mutations: window.__kitMutations, envois: window.__kitEnvois,
     focus: actif && actif !== document.body ? window.__kitSelecteur(actif) : null,
     contexte: actif && actif !== document.body ? actif.outerHTML.slice(0, 250) : null };
 }
@@ -2539,6 +2783,7 @@ async function testerRaccourcis(page) {
       let apres;
       try { apres = await page.evaluate(pageRaccourci, 'apres'); } catch (e) { apres = { adresse: 'navigation' }; }
       const effets = [];
+      if (apres.envois > 0) effets.push('envoi au site, bloque par le kit');
       if (apres.adresse !== avant.adresse) effets.push('changement de page ou d\'adresse');
       else {
         if (apres.focus) effets.push('focus deplace');
@@ -2550,8 +2795,7 @@ async function testerRaccourcis(page) {
           message: 'La touche « ' + touche + ' » seule declenche une action (' + effets.join(', ') + ') : verifier que ce raccourci peut etre desactive, configure, ou qu\'il ne marche que sur son composant',
           selector: apres.focus || 'html', context: apres.contexte || '<html>' }));
         if (apres.adresse !== avant.adresse) {
-          await page.goto(adresse);
-          await page.evaluate(pagePreparer);
+          await revenirSurLaPage(page, adresse);
           await page.evaluate(pageRaccourci, 'installer');
         } else await page.keyboard.press('Escape');
         if (anomalies.length >= 3) break;
@@ -2564,18 +2808,12 @@ async function testerRaccourcis(page) {
 }
 
 // 7.4 : une liste deroulante qui change de contexte des la selection d'une option.
-// L'envoi des formulaires est intercepte : il est detecte, mais bloque.
+// L'envoi des formulaires est detecte, mais bloque (pageBloquerEnvois).
 function pageListe(action) {
   if (action === 'candidats') {
     const listes = Array.from(document.querySelectorAll('select:not([multiple]):not([disabled])'))
       .filter((s) => s.options.length >= 2 && s.getClientRects().length > 0).slice(0, 5);
     listes.forEach((s, i) => s.setAttribute('data-kit-liste', String(i)));
-    if (!window.__kitEnvois) {
-      window.__kitEnvois = 0;
-      document.addEventListener('submit', (e) => { window.__kitEnvois += 1; e.preventDefault(); }, true);
-      HTMLFormElement.prototype.submit = function () { window.__kitEnvois += 1; };
-      HTMLFormElement.prototype.requestSubmit = function () { window.__kitEnvois += 1; };
-    }
     return listes.length;
   }
   if (action === 'nettoyer') {
@@ -2628,7 +2866,7 @@ async function testerListesDeroulantes(page) {
     try { r = await page.evaluate(pageListe, { id, etape: 'verifier', avant: changement.avant }); } catch (e) { r = null; }
     const effets = [];
     if (!r || r.adresse !== changement.adresse) effets.push('changement de page');
-    if (r && r.envoi) effets.push('envoi du formulaire');
+    if (r && r.envoi) effets.push('envoi au site, bloque par le kit');
     if (fenetres.length) effets.push('nouvelle fenetre');
     if (r && r.focus) effets.push('focus deplace');
     if (!effets.length && r && r.statut) {
@@ -2643,8 +2881,7 @@ async function testerListesDeroulantes(page) {
         selector: r ? r.selecteur : 'select', context: r ? r.contexte : '<select>' }));
     }
     if (!r || r.adresse !== changement.adresse) {
-      await page.goto(adresse);
-      await page.evaluate(pagePreparer);
+      await revenirSurLaPage(page, adresse);
       break;
     }
   }
@@ -2663,13 +2900,8 @@ async function testerZoom(page) {
   } finally {
     await changerLargeur(page, taille);
   }
-  return apres.filter((c) => !avant[c.id]).slice(0, 10).map((c) => versFormatPa11y({
-    code: 'kit-zoom-200',
-    type: 'error',
-    message: 'Texte coupe quand la page est agrandie a 200 % (zoom du navigateur, ' + Math.round(taille.width / 2) + ' px de large)',
-    selector: c.selecteur,
-    context: c.contexte
-  }));
+  return textesCoupes(avant, apres, 'kit-zoom-200',
+    'Texte coupe quand la page est agrandie a 200 % (zoom du navigateur, ' + Math.round(taille.width / 2) + ' px de large)');
 }
 
 // 13.9
@@ -2790,6 +3022,7 @@ async function executerTestsBonus(page) {
     context: '<html>'
   }));
   await page.evaluate(pagePreparer);
+  await page.evaluate(pageBloquerEnvois);
   const navigation = await testerNavigation(page);
   const statiques = await page.evaluate(pageTestsStatiques, {
     liensVagues: LIENS_VAGUES,
@@ -2814,7 +3047,7 @@ async function executerTestsBonus(page) {
   const raccourcis = await testerRaccourcis(page);
   const listes = await testerListesDeroulantes(page);
   const contenus = await testerContenusAdditionnels(page);
-  return [...fenetres, ...navigation, ...[...statiques, ...images, ...structure, ...composants, ...audit, ...complements, ...presentation, ...aVerifier, ...planDuSite, ...motifs].map(versFormatPa11y),
+  return [...fenetres, ...navigation, ...plafonner([...statiques, ...images, ...structure, ...composants, ...audit, ...complements, ...presentation, ...aVerifier, ...planDuSite, ...motifs], MAX_PAR_MOTIF).map(versFormatPa11y),
     ...clavier, ...contrastes, ...reflow, ...espacement, ...zoom, ...orientation, ...motifsClavier, ...raccourcis, ...listes, ...contenus];
 }
 
@@ -2826,7 +3059,7 @@ module.exports = {
   // Exportes pour les tests du kit lui-meme.
   _interne: {
     pagePreparer, pageNavigation, pageEtatFocus, pageTestsStatiques, pageTestsImages, pageTestsStructure, pageTestsComposants, pageTestsMotifs, pageTestsAudit, pageTestsComplements,
-    pageTestReflow, pageCandidatsContraste, parcourirAuClavier, testerContrasteSurImage, testerReflow, lirePng,
+    pageTestReflow, pageCandidatsContraste, parcourirAuClavier, testerContrasteSurImage, testerReflow, lirePng, plafonner,
     LIENS_VAGUES, ALTS_SUSPECTS
   }
 };

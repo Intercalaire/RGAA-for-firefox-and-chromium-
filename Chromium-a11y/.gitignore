@@ -5,4 +5,6 @@ capture-*.png
 resultats.txt
 serveur.log
 pa11y-report.json
-pa11yci-url.json
+pa11yci-lance.json
+rapport-rgaa.html
+rgaa-recapitulatif.txt

@@ -22,6 +22,7 @@ const fs = require('fs');
 const { firefox } = require('playwright');
 const AxeBuilder = require('@axe-core/playwright').default;
 const { executerTestsBonus, requalifierAnomalies, verifierChargement, avecDelai } = require('./tests-bonus');
+const { schemaCouleurs } = require('./theme');
 
 /* ------------------------------------------------------------------ */
 /* Configuration                                                       */
@@ -109,6 +110,9 @@ async function analyser(page, url, capture) {
   }
 
   const resultats = await constructeur.analyze();
+  // Regles qui ont trouve des elements a controler, reussies ou non : elles
+  // rendent leurs criteres applicables dans le taux RGAA (rgaa-report.js).
+  const regles = [...resultats.passes, ...resultats.violations, ...resultats.incomplete].map((r) => r.id);
   const axe = await requalifierAnomalies(page, [
     ...resultats.violations.flatMap((r) => versFormatPa11y(r, 'error')),
     ...resultats.incomplete.flatMap((r) => versFormatPa11y(r, 'warning'))
@@ -122,14 +126,14 @@ async function analyser(page, url, capture) {
   } catch (erreur) {
     if (!page.isClosed()) console.error(`\n  Tests bonus impossibles sur ${url} : ${erreur.message}`);
   }
-  if (page.isClosed()) return { anomalies: [], erreurs: 0 };
+  if (page.isClosed()) return { anomalies: [], erreurs: 0, regles };
 
   const erreurs = [...axe, ...bonus].filter((a) => a.type === 'error');
   const avertissements = [...axe, ...bonus].filter((a) => a.type !== 'error' && !a.nonApplicable);
   const ecartees = axe.filter((a) => a.nonApplicable);
 
   console.log(`${erreurs.length} erreur(s), ${avertissements.length} a verifier`);
-  return { anomalies: [...erreurs, ...avertissements, ...ecartees], erreurs: erreurs.length };
+  return { anomalies: [...erreurs, ...avertissements, ...ecartees], erreurs: erreurs.length, regles };
 }
 
 async function main() {
@@ -144,10 +148,11 @@ async function main() {
   const navigateur = await firefox.launch({
     firefoxUserPrefs: { 'media.autoplay.default': 0, 'media.autoplay.blocking_policy': 0, 'media.volume_scale': '0.0' }
   });
-  const contexte = await navigateur.newContext();
+  const contexte = await navigateur.newContext({ colorScheme: schemaCouleurs() });
   let page = await contexte.newPage();
 
   const resultats = {};
+  const reglesAppliquees = {};
   let totalErreurs = 0;
   let totalAnomalies = 0;
   let echecs = 0;
@@ -156,7 +161,8 @@ async function main() {
   try {
     for (const url of URLS) {
       try {
-        const { anomalies, erreurs } = await avecDelai(analyser(page, url, capture), url);
+        const { anomalies, erreurs, regles } = await avecDelai(analyser(page, url, capture), url);
+        reglesAppliquees[url] = regles;
         resultats[url] = anomalies;
         totalErreurs += erreurs;
         totalAnomalies += anomalies.length;
@@ -179,6 +185,7 @@ async function main() {
     errors: totalErreurs,
     navigateur: 'firefox',
     echecs: raisons,
+    reglesAppliquees,
     results: resultats
   };
 
