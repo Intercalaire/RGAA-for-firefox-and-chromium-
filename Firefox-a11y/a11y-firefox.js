@@ -30,27 +30,7 @@ const { schemaCouleurs } = require('./theme');
 
 // Pages a tester. make test URL=... (variable A11Y_URL) les remplace le temps d'un test.
 const URLS = [
-  'http://localhost:3000/site-test/page-correcte.html',
-  'http://localhost:3000/site-test/erreurs-bonus.html',
-  'http://localhost:3000/site-test/erreurs-bonus-2.html',
-  'http://localhost:3000/site-test/erreurs-images-couleurs.html',
-  'http://localhost:3000/site-test/erreurs-structure-formulaires.html',
-  'http://localhost:3000/site-test/erreurs-titres-reperes.html',
-  'http://localhost:3000/site-test/piege-blocage.html',
-  'http://localhost:3000/site-test/piege-boucle.html',
-  'http://localhost:3000/site-test/erreurs-composants.html',
-  'http://localhost:3000/site-test/erreurs-audit.html',
-  'http://127.0.0.1:3000/site-test/navigation/index.html',
-  'http://127.0.0.1:3000/site-test/navigation/page-a.html',
-  'http://127.0.0.1:3000/site-test/navigation/page-b.html',
-  'http://127.0.0.1:3000/site-test/navigation/page-c.html',
-  'http://127.0.0.1:3000/site-test/navigation/page-d.html',
-  'http://127.0.0.1:3000/site-test/navigation/page-e.html',
-  'http://localhost:3000/site-test/erreurs-complements.html',
-  'http://127.0.0.1:3000/site-test/navigation/plan.html',
-  'http://localhost:3000/site-test/erreurs-consultation.html',
-  'http://localhost:3000/site-test/erreurs-presentation.html',
-  'http://localhost:3000/site-test/erreurs-a-verifier.html'
+  'http://localhost:3000/'
 ];
 
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];

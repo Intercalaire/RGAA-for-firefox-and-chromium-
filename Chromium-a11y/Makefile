@@ -17,7 +17,7 @@ CHROME_DETECTE = $(shell f=$$(readlink -f "$$(command -v pa11y-ci)" 2>/dev/null)
 	| sed -n "s/.*chrome: '\([0-9.]*\)'.*/\1/p" | head -1)
 CHROME_VERSION ?= $(or $(CHROME_DETECTE),155.0.8059.39)
 
-# Versions fixees, identiques a celles de l'image Chromium du CI (a11y-kit/chromium/Dockerfile).
+# Versions fixees, identiques a celles du job GitLab (gitlab-ci.yml).
 PA11Y_CI_VERSION ?= 5.0.0
 REPORTER_VERSION ?= 8.1.1
 OUTILS = pa11y-ci@$(PA11Y_CI_VERSION) pa11y-ci-reporter-html@$(REPORTER_VERSION)
